@@ -209,16 +209,21 @@ async function generateCommitMessage(
 		? "The diff may contain binary file entries — ignore them."
 		: "none";
 
-	const userPrompt = `Diff:
+	const userContext = userArgs
+		? `\n\nIMPORTANT USER CONTEXT:
+"${userArgs}"
+You MUST follow this instruction exactly when generating the commit message.`
+		: "";
+
+	const userPrompt = `Generate a git commit message for the following diff.${userContext}
+
+Diff:
 ${diffForPrompt}
 
 Detected scope hint: ${scopeHint || "none"}
-Extra context from user: ${userArgs || "none"}
 Additional repo context:
 ${extraContextText}
-Binary file note: ${binaryLine}
-
-Generate the commit message.`;
+Binary file note: ${binaryLine}`;
 
 	const messages: UserMessage[] = [
 		{
