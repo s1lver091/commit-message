@@ -1,0 +1,308 @@
+import { complete } from "@mariozechner/pi-ai";
+import type { UserMessage } from "@mariozechner/pi-ai";
+import type { ExtensionAPI, ExtensionCommandContext } from "@mariozechner/pi-coding-agent";
+
+type GitResult = {
+	stdout: string;
+	stderr: string;
+	code: number;
+};
+
+const MAX_DIFF_LENGTH = 8000;
+
+const CONVENTIONAL_SUBJECT_RE = /^\w+(\(\w+\))?!?:/;
+
+const SYSTEM_PROMPT = `You are a git commit message generator. Given a git diff, produce a single commit
+message following the Conventional Commits 1.0.0 specification.
+
+Rules:
+- Format: <type>(<scope>): <description>
+- Types: feat, fix, docs, style, refactor, perf, test, chore, ci, build
+- Scope is optional. If provided, use lowercase, short name of the affected module.
+- Description: imperative mood, lowercase, no period at end, max 72 chars total for subject line.
+- Add a footer "BREAKING CHANGE: <description>" only if the change breaks an existing API.
+- If multiple logical changes exist, pick the most significant for the subject line.
+- Output ONLY the commit message. No explanation, no markdown fences.`;
+
+const STAGE_ALL_OPTION = "Stage all changes (git add -A) and continue";
+const CANCEL_OPTION = "Cancel";
+
+const COMMIT_OPTION = "Commit with this message";
+const EDIT_OPTION = "Edit message";
+const REGENERATE_OPTION = "Regenerate";
+
+function truncateDiff(diff: string, maxLength = MAX_DIFF_LENGTH): string {
+	if (diff.length <= maxLength) {
+		return diff;
+	}
+	return `${diff.slice(0, maxLength)}\n[diff truncated for length]`;
+}
+
+function detectScope(diff: string): string {
+	const files = new Set<string>();
+	const re = /^diff --git a\/(\S+)/gm;
+	let match: RegExpExecArray | null;
+
+	while ((match = re.exec(diff)) !== null) {
+		files.add(match[1]);
+	}
+
+	const changedFiles = [...files];
+	if (changedFiles.length === 0) {
+		return "";
+	}
+
+	if (changedFiles.length === 1) {
+		const file = changedFiles[0].split("/").pop() ?? changedFiles[0];
+		const dotIndex = file.lastIndexOf(".");
+		return dotIndex > 0 ? file.slice(0, dotIndex) : file;
+	}
+
+	const topLevelDirs = changedFiles
+		.map((f) => f.split("/")[0])
+		.filter((d) => d.length > 0);
+	const uniqueDirs = [...new Set(topLevelDirs)];
+
+	return uniqueDirs.length === 1 ? uniqueDirs[0] : "";
+}
+
+function firstLine(message: string): string {
+	return (message.split(/\r?\n/)[0] ?? "").trim();
+}
+
+function looksLikeConventionalCommitSubject(input: string): boolean {
+	return CONVENTIONAL_SUBJECT_RE.test(input.trim());
+}
+
+async function git(pi: ExtensionAPI, args: string[]): Promise<GitResult> {
+	const result = await pi.exec("git", args);
+	return {
+		stdout: result.stdout ?? "",
+		stderr: result.stderr ?? "",
+		code: result.code ?? 1,
+	};
+}
+
+async function generateCommitMessage(
+	ctx: ExtensionCommandContext,
+	diffForPrompt: string,
+	scopeHint: string,
+	userArgs: string,
+	extraContext: string[],
+	hasBinaryEntries: boolean,
+): Promise<string | undefined> {
+	if (!ctx.model) {
+		ctx.ui.notify("No model selected for commit message generation.", "error");
+		return undefined;
+	}
+
+	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
+	if (!auth.ok) {
+		ctx.ui.notify(auth.error, "error");
+		return undefined;
+	}
+	if (!auth.apiKey) {
+		ctx.ui.notify(`No API key for ${ctx.model.provider}/${ctx.model.id}.`, "error");
+		return undefined;
+	}
+
+	const extraContextText =
+		extraContext.length > 0
+			? extraContext.map((line) => `- ${line}`).join("\n")
+			: "none";
+	const binaryLine = hasBinaryEntries
+		? "The diff may contain binary file entries — ignore them."
+		: "none";
+
+	const userPrompt = `Diff:
+${diffForPrompt}
+
+Detected scope hint: ${scopeHint || "none"}
+Extra context from user: ${userArgs || "none"}
+Additional repo context:
+${extraContextText}
+Binary file note: ${binaryLine}
+
+Generate the commit message.`;
+
+	const messages: UserMessage[] = [
+		{
+			role: "user",
+			content: [{ type: "text", text: userPrompt }],
+			timestamp: Date.now(),
+		} satisfies UserMessage,
+	];
+
+	const response = await complete(
+		ctx.model,
+		{ systemPrompt: SYSTEM_PROMPT, messages },
+		{ apiKey: auth.apiKey, headers: auth.headers, signal: ctx.signal },
+	);
+
+	if (response.stopReason === "aborted") {
+		ctx.ui.notify("Commit message generation aborted.", "warning");
+		return undefined;
+	}
+
+	const text = response.content
+		.filter((part): part is { type: "text"; text: string } => part.type === "text")
+		.map((part) => part.text)
+		.join("\n")
+		.trim();
+
+	if (!text) {
+		ctx.ui.notify("Model returned an empty commit message.", "warning");
+		return undefined;
+	}
+
+	return text;
+}
+
+export default function commitMessageExtension(pi: ExtensionAPI) {
+	pi.registerCommand("commit", {
+		description: "Generate a Conventional Commits message from staged changes and commit",
+		handler: async (args, ctx) => {
+			if (!ctx.hasUI) {
+				return;
+			}
+
+			let stagedStat = await git(pi, ["diff", "--staged", "--stat"]);
+			if (stagedStat.code !== 0) {
+				ctx.ui.notify("Not a git repository.", "error");
+				return;
+			}
+
+			if (stagedStat.stdout.trim() === "") {
+				const choice = await ctx.ui.select(
+					"Nothing is staged. What would you like to do?",
+					[STAGE_ALL_OPTION, CANCEL_OPTION],
+				);
+
+				if (choice !== STAGE_ALL_OPTION) {
+					return;
+				}
+
+				const addAllResult = await git(pi, ["add", "-A"]);
+				if (addAllResult.code !== 0) {
+					const addErr = addAllResult.stderr.trim() || addAllResult.stdout.trim() || "unknown error";
+					ctx.ui.notify(`Failed to stage changes: ${addErr}`, "error");
+					return;
+				}
+
+				stagedStat = await git(pi, ["diff", "--staged", "--stat"]);
+				if (stagedStat.stdout.trim() === "") {
+					ctx.ui.notify("No changes to commit.", "info");
+					return;
+				}
+			}
+
+			const diffResult = await git(pi, ["diff", "--staged"]);
+			if (diffResult.code !== 0) {
+				const diffErr = diffResult.stderr.trim() || diffResult.stdout.trim() || "unknown error";
+				ctx.ui.notify(`Failed to read staged diff: ${diffErr}`, "error");
+				return;
+			}
+			const rawDiff = diffResult.stdout;
+
+			if (rawDiff.trim() === "") {
+				ctx.ui.notify(
+					"Staged files found but diff is empty. Try committing after making changes.",
+					"warning",
+				);
+				return;
+			}
+
+			let diffForPrompt = rawDiff;
+			if (rawDiff.length > MAX_DIFF_LENGTH) {
+				ctx.ui.notify("Diff is large — truncated for message generation.", "info");
+				diffForPrompt = truncateDiff(rawDiff, MAX_DIFF_LENGTH);
+			}
+
+			const scopeHint = detectScope(rawDiff);
+			const userArgs = args.trim();
+			const hasBinaryEntries = /Binary files .* differ/.test(rawDiff);
+
+			const isMergeCommit = (await git(pi, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]))
+				.code === 0;
+			const isInitialCommit = (await git(pi, ["log", "--oneline", "-1"]))
+				.code !== 0;
+
+			const extraContext: string[] = [];
+			if (isInitialCommit) {
+				extraContext.push("Note: this is the initial commit for the repository.");
+			}
+			if (isMergeCommit) {
+				extraContext.push("Note: this is a merge commit resolution.");
+			}
+
+			let currentMessage: string | undefined;
+			if (looksLikeConventionalCommitSubject(userArgs)) {
+				currentMessage = userArgs;
+			} else {
+				currentMessage = await generateCommitMessage(
+					ctx,
+					diffForPrompt,
+					scopeHint,
+					userArgs,
+					extraContext,
+					hasBinaryEntries,
+				);
+			}
+
+			if (!currentMessage) {
+				return;
+			}
+
+			let regenerateCount = 0;
+
+			while (true) {
+				const tip =
+					regenerateCount >= 3 ? "\n\nTip: use 'Edit message' to adjust directly." : "";
+
+				const choice = await ctx.ui.select(
+					`Generated commit message:\n\n  ${currentMessage}\n\nWhat would you like to do?${tip}`,
+					[COMMIT_OPTION, EDIT_OPTION, REGENERATE_OPTION, CANCEL_OPTION],
+				);
+
+				if (choice === COMMIT_OPTION) {
+					break;
+				}
+
+				if (choice === EDIT_OPTION) {
+					const edited = await ctx.ui.editor("Edit commit message:", currentMessage);
+					if (edited?.trim()) {
+						currentMessage = edited.trim();
+					}
+					continue;
+				}
+
+				if (choice === REGENERATE_OPTION) {
+					regenerateCount += 1;
+					const regenerated = await generateCommitMessage(
+						ctx,
+						diffForPrompt,
+						scopeHint,
+						userArgs,
+						extraContext,
+						hasBinaryEntries,
+					);
+					if (regenerated) {
+						currentMessage = regenerated;
+					}
+					continue;
+				}
+
+				return;
+			}
+
+			const commitResult = await git(pi, ["commit", "-m", currentMessage]);
+			if (commitResult.code === 0) {
+				ctx.ui.notify(`Committed: ${firstLine(currentMessage)}`, "info");
+				return;
+			}
+
+			const errorText = commitResult.stderr.trim() || commitResult.stdout.trim() || "unknown error";
+			ctx.ui.notify(`Commit failed: ${errorText}`, "error");
+		},
+	});
+}
