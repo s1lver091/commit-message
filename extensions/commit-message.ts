@@ -1,6 +1,10 @@
 import { complete } from "@mariozechner/pi-ai";
 import type { UserMessage } from "@mariozechner/pi-ai";
-import type { ExtensionAPI, ExtensionCommandContext } from "@mariozechner/pi-coding-agent";
+import {
+	type ExtensionAPI,
+	type ExtensionCommandContext,
+	BorderedLoader,
+} from "@mariozechner/pi-coding-agent";
 
 type GitResult = {
 	stdout: string;
@@ -106,6 +110,8 @@ async function generateCommitMessage(
 		return undefined;
 	}
 
+	const model = ctx.model;
+
 	const extraContextText =
 		extraContext.length > 0
 			? extraContext.map((line) => `- ${line}`).join("\n")
@@ -133,29 +139,47 @@ Generate the commit message.`;
 		} satisfies UserMessage,
 	];
 
-	const response = await complete(
-		ctx.model,
-		{ systemPrompt: SYSTEM_PROMPT, messages },
-		{ apiKey: auth.apiKey, headers: auth.headers, signal: ctx.signal },
-	);
+	const generatedMessage = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
+		const loader = new BorderedLoader(
+			tui,
+			theme,
+			`Generating commit message using ${model.id}...`,
+		);
 
-	if (response.stopReason === "aborted") {
-		ctx.ui.notify("Commit message generation aborted.", "warning");
+		loader.onAbort = () => done(null);
+
+		const doGenerate = async () => {
+			const response = await complete(
+				model,
+				{ systemPrompt: SYSTEM_PROMPT, messages },
+				{ apiKey: auth.apiKey, headers: auth.headers, signal: loader.signal },
+			);
+
+			if (response.stopReason === "aborted") {
+				done(null);
+				return;
+			}
+
+			const text = response.content
+				.filter((part): part is { type: "text"; text: string } => part.type === "text")
+				.map((part) => part.text)
+				.join("\n")
+				.trim();
+
+			done(text || null);
+		};
+
+		doGenerate().catch(() => done(null));
+
+		return loader;
+	});
+
+	if (!generatedMessage) {
+		ctx.ui.notify("Commit message generation failed or was cancelled.", "warning");
 		return undefined;
 	}
 
-	const text = response.content
-		.filter((part): part is { type: "text"; text: string } => part.type === "text")
-		.map((part) => part.text)
-		.join("\n")
-		.trim();
-
-	if (!text) {
-		ctx.ui.notify("Model returned an empty commit message.", "warning");
-		return undefined;
-	}
-
-	return text;
+	return generatedMessage;
 }
 
 export default function commitMessageExtension(pi: ExtensionAPI) {
