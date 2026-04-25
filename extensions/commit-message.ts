@@ -5,6 +5,9 @@ import {
 	type ExtensionCommandContext,
 	BorderedLoader,
 } from "@mariozechner/pi-coding-agent";
+import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { homedir } from "node:os";
 
 type GitResult = {
 	stdout: string;
@@ -12,7 +15,19 @@ type GitResult = {
 	code: number;
 };
 
-const MAX_DIFF_LENGTH = 8000;
+type CommitMessageConfig = {
+	maxDiffLength: number;
+};
+
+const DEFAULT_MAX_DIFF_LENGTH = 8000;
+const MIN_DIFF_LENGTH = 1000;
+const MAX_DIFF_LENGTH = 50000;
+
+const DEFAULT_CONFIG: CommitMessageConfig = {
+	maxDiffLength: DEFAULT_MAX_DIFF_LENGTH,
+};
+
+const CONFIG_FILE_NAME = "commit-message-settings.json";
 
 const CONVENTIONAL_SUBJECT_RE = /^\w+(\(\w+\))?!?:/;
 
@@ -35,7 +50,44 @@ const COMMIT_OPTION = "Commit with this message";
 const EDIT_OPTION = "Edit message";
 const REGENERATE_OPTION = "Regenerate";
 
-function truncateDiff(diff: string, maxLength = MAX_DIFF_LENGTH): string {
+const SEND_FULL_DIFF_OPTION = "Send full diff";
+const USE_TRUNCATED_DIFF_OPTION = "Use truncated diff";
+
+function getConfigDir(): string {
+	return join(homedir(), ".pi", "agent", "data", "commit-message");
+}
+
+function getConfigPath(): string {
+	return join(getConfigDir(), CONFIG_FILE_NAME);
+}
+
+async function loadConfig(): Promise<CommitMessageConfig> {
+	try {
+		const configPath = getConfigPath();
+		const content = await readFile(configPath, "utf8");
+		const parsed = JSON.parse(content) as Partial<CommitMessageConfig>;
+
+		return {
+			maxDiffLength: clampDiffLength(parsed.maxDiffLength ?? DEFAULT_MAX_DIFF_LENGTH),
+		};
+	} catch {
+		return { ...DEFAULT_CONFIG };
+	}
+}
+
+async function saveConfig(config: CommitMessageConfig): Promise<void> {
+	const configDir = getConfigDir();
+	const configPath = getConfigPath();
+
+	await mkdir(configDir, { recursive: true });
+	await writeFile(configPath, JSON.stringify(config, null, 2), "utf8");
+}
+
+function clampDiffLength(value: number): number {
+	return Math.max(MIN_DIFF_LENGTH, Math.min(MAX_DIFF_LENGTH, value));
+}
+
+function truncateDiff(diff: string, maxLength: number): string {
 	if (diff.length <= maxLength) {
 		return diff;
 	}
@@ -190,6 +242,8 @@ export default function commitMessageExtension(pi: ExtensionAPI) {
 				return;
 			}
 
+			const config = await loadConfig();
+
 			let stagedStat = await git(pi, ["diff", "--staged", "--stat"]);
 			if (stagedStat.code !== 0) {
 				ctx.ui.notify("Not a git repository.", "error");
@@ -237,9 +291,19 @@ export default function commitMessageExtension(pi: ExtensionAPI) {
 			}
 
 			let diffForPrompt = rawDiff;
-			if (rawDiff.length > MAX_DIFF_LENGTH) {
-				ctx.ui.notify("Diff is large — truncated for message generation.", "info");
-				diffForPrompt = truncateDiff(rawDiff, MAX_DIFF_LENGTH);
+
+			if (rawDiff.length > config.maxDiffLength) {
+				const choice = await ctx.ui.select(
+					`Diff is large (${rawDiff.length.toLocaleString()} chars). Max set to ${config.maxDiffLength.toLocaleString()} chars.`,
+					[SEND_FULL_DIFF_OPTION, USE_TRUNCATED_DIFF_OPTION],
+				);
+
+				if (choice === SEND_FULL_DIFF_OPTION) {
+					diffForPrompt = rawDiff;
+					ctx.ui.notify("Sending full diff to the model.", "info");
+				} else {
+					diffForPrompt = truncateDiff(rawDiff, config.maxDiffLength);
+				}
 			}
 
 			const scopeHint = detectScope(rawDiff);
@@ -327,6 +391,78 @@ export default function commitMessageExtension(pi: ExtensionAPI) {
 
 			const errorText = commitResult.stderr.trim() || commitResult.stdout.trim() || "unknown error";
 			ctx.ui.notify(`Commit failed: ${errorText}`, "error");
+		},
+	});
+
+	pi.registerCommand("commit:config", {
+		description: "Configure /commit settings",
+		handler: async (args, ctx) => {
+			if (!ctx.hasUI) {
+				return;
+			}
+
+			const config = await loadConfig();
+
+			const choice = await ctx.ui.select(
+				`Max diff length: ${config.maxDiffLength.toLocaleString()} chars`,
+				[
+					`Set to 4000 chars`,
+					`Set to 8000 chars`,
+					`Set to 16000 chars`,
+					`Set to 32000 chars`,
+					`Set to 50000 chars`,
+					`Custom...`,
+					"Cancel",
+				],
+			);
+
+			if (!choice || choice === "Cancel") {
+				return;
+			}
+
+			const lengthMap: Record<string, number> = {
+				"Set to 4000 chars": 4000,
+				"Set to 8000 chars": 8000,
+				"Set to 16000 chars": 16000,
+				"Set to 32000 chars": 32000,
+				"Set to 50000 chars": 50000,
+			};
+
+			let newLength: number | undefined;
+
+			if (choice === "Custom...") {
+				const input = await ctx.ui.input(
+					`Custom max diff length (${MIN_DIFF_LENGTH}-${MAX_DIFF_LENGTH}):`,
+					config.maxDiffLength.toString(),
+				);
+
+				if (!input) {
+					return;
+				}
+
+				const parsed = parseInt(input.trim(), 10);
+				if (isNaN(parsed)) {
+					ctx.ui.notify("Invalid number. Keeping current value.", "warning");
+					return;
+				}
+
+				newLength = clampDiffLength(parsed);
+
+				if (newLength !== parsed) {
+					ctx.ui.notify(
+						`Value clamped to ${newLength.toLocaleString()} chars (min: ${MIN_DIFF_LENGTH}, max: ${MAX_DIFF_LENGTH}).`,
+						"info",
+					);
+				}
+			} else {
+				newLength = lengthMap[choice];
+			}
+
+			if (newLength !== undefined) {
+				config.maxDiffLength = newLength;
+				await saveConfig(config);
+				ctx.ui.notify(`Max diff length set to ${newLength.toLocaleString()} chars.`, "info");
+			}
 		},
 	});
 }
