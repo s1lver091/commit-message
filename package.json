@@ -1,6 +1,6 @@
 {
   "name": "@s1lver091/pi-commit-message",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Pi extension that generates Conventional Commit messages from staged diff and commits via /commit",
   "license": "MIT",
   "type": "module",

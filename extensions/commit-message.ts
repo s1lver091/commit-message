@@ -17,7 +17,10 @@ type GitResult = {
 
 type CommitMessageConfig = {
 	maxDiffLength: number;
+	verbosity: VerbosityLevel;
 };
+
+type VerbosityLevel = "short" | "simple" | "normal" | "verbose";
 
 const DEFAULT_MAX_DIFF_LENGTH = 8000;
 const MIN_DIFF_LENGTH = 1000;
@@ -25,23 +28,55 @@ const MAX_DIFF_LENGTH = 50000;
 
 const DEFAULT_CONFIG: CommitMessageConfig = {
 	maxDiffLength: DEFAULT_MAX_DIFF_LENGTH,
+	verbosity: "normal",
 };
 
 const CONFIG_FILE_NAME = "commit-message-settings.json";
 
 const CONVENTIONAL_SUBJECT_RE = /^\w+(\(\w+\))?!?:/;
 
-const SYSTEM_PROMPT = `You are a git commit message generator. Given a git diff, produce a single commit
-message following the Conventional Commits 1.0.0 specification.
+function buildSystemPrompt(verbosity: VerbosityLevel): string {
+	const base = `You are a git commit message generator. Given a git diff, produce a commit message following the Conventional Commits 1.0.0 specification.
+
+Types: feat, fix, docs, style, refactor, perf, test, chore, ci, build
+Format: <type>(<scope>): <description>`;
+
+	switch (verbosity) {
+		case "short":
+			return `${base}
+
+Output ONLY the subject line. Imperative mood, lowercase, no period, max 50 chars.`;
+
+		case "simple":
+			return `${base}
 
 Rules:
-- Format: <type>(<scope>): <description>
-- Types: feat, fix, docs, style, refactor, perf, test, chore, ci, build
+- Scope is optional. If provided, use lowercase.
+- Description: imperative mood, lowercase, no period at end, max 72 chars total.
+- Output ONLY the subject line. No explanation, no markdown fences.`;
+
+		case "normal":
+			return `${base}
+
+Rules:
 - Scope is optional. If provided, use lowercase, short name of the affected module.
 - Description: imperative mood, lowercase, no period at end, max 72 chars total for subject line.
 - Add a footer "BREAKING CHANGE: <description>" only if the change breaks an existing API.
 - If multiple logical changes exist, pick the most significant for the subject line.
 - Output ONLY the commit message. No explanation, no markdown fences.`;
+
+		case "verbose":
+			return `${base}
+
+Rules:
+- Scope is optional. If provided, use lowercase, short name of the affected module.
+- Description: imperative mood, lowercase, no period at end, max 72 chars total for subject line.
+- Add a footer "BREAKING CHANGE: <description>" only if the change breaks an existing API.
+- If multiple logical changes exist, pick the most significant for the subject line.
+- Include a concise body explaining what changed and why (if non-trivial).
+- Output ONLY the commit message. No explanation, no markdown fences.`;
+	}
+}
 
 const STAGE_ALL_OPTION = "Stage all changes (git add -A) and continue";
 const CANCEL_OPTION = "Cancel";
@@ -69,6 +104,7 @@ async function loadConfig(): Promise<CommitMessageConfig> {
 
 		return {
 			maxDiffLength: clampDiffLength(parsed.maxDiffLength ?? DEFAULT_MAX_DIFF_LENGTH),
+			verbosity: (parsed.verbosity as VerbosityLevel) ?? DEFAULT_CONFIG.verbosity,
 		};
 	} catch {
 		return { ...DEFAULT_CONFIG };
@@ -146,6 +182,7 @@ async function generateCommitMessage(
 	userArgs: string,
 	extraContext: string[],
 	hasBinaryEntries: boolean,
+	verbosity: VerbosityLevel,
 ): Promise<string | undefined> {
 	if (!ctx.model) {
 		ctx.ui.notify("No model selected for commit message generation.", "error");
@@ -203,7 +240,7 @@ Generate the commit message.`;
 		const doGenerate = async () => {
 			const response = await complete(
 				model,
-				{ systemPrompt: SYSTEM_PROMPT, messages },
+				{ systemPrompt: buildSystemPrompt(verbosity), messages },
 				{ apiKey: auth.apiKey, headers: auth.headers, signal: loader.signal },
 			);
 
@@ -334,6 +371,7 @@ export default function commitMessageExtension(pi: ExtensionAPI) {
 					userArgs,
 					extraContext,
 					hasBinaryEntries,
+					config.verbosity,
 				);
 			}
 
@@ -373,6 +411,7 @@ export default function commitMessageExtension(pi: ExtensionAPI) {
 						userArgs,
 						extraContext,
 						hasBinaryEntries,
+							config.verbosity,
 					);
 					if (regenerated) {
 						currentMessage = regenerated;
@@ -403,65 +442,118 @@ export default function commitMessageExtension(pi: ExtensionAPI) {
 
 			const config = await loadConfig();
 
-			const choice = await ctx.ui.select(
-				`Max diff length: ${config.maxDiffLength.toLocaleString()} chars`,
+			const settingChoice = await ctx.ui.select(
+				"Select setting to configure:",
 				[
-					`Set to 4000 chars`,
-					`Set to 8000 chars`,
-					`Set to 16000 chars`,
-					`Set to 32000 chars`,
-					`Set to 50000 chars`,
-					`Custom...`,
+					`Max diff length (${config.maxDiffLength.toLocaleString()} chars)`,
+					`Verbosity (${config.verbosity})`,
 					"Cancel",
 				],
 			);
 
-			if (!choice || choice === "Cancel") {
+			if (!settingChoice || settingChoice === "Cancel") {
 				return;
 			}
 
-			const lengthMap: Record<string, number> = {
-				"Set to 4000 chars": 4000,
-				"Set to 8000 chars": 8000,
-				"Set to 16000 chars": 16000,
-				"Set to 32000 chars": 32000,
-				"Set to 50000 chars": 50000,
-			};
-
-			let newLength: number | undefined;
-
-			if (choice === "Custom...") {
-				const input = await ctx.ui.input(
-					`Custom max diff length (${MIN_DIFF_LENGTH}-${MAX_DIFF_LENGTH}):`,
-					config.maxDiffLength.toString(),
+			if (settingChoice.startsWith("Max diff length")) {
+				const choice = await ctx.ui.select(
+					`Max diff length: ${config.maxDiffLength.toLocaleString()} chars`,
+					[
+						`Set to 4000 chars`,
+						`Set to 8000 chars`,
+						`Set to 16000 chars`,
+						`Set to 32000 chars`,
+						`Set to 50000 chars`,
+						`Custom...`,
+						"Cancel",
+					],
 				);
 
-				if (!input) {
+				if (!choice || choice === "Cancel") {
 					return;
 				}
 
-				const parsed = parseInt(input.trim(), 10);
-				if (isNaN(parsed)) {
-					ctx.ui.notify("Invalid number. Keeping current value.", "warning");
-					return;
-				}
+				const lengthMap: Record<string, number> = {
+					"Set to 4000 chars": 4000,
+					"Set to 8000 chars": 8000,
+					"Set to 16000 chars": 16000,
+					"Set to 32000 chars": 32000,
+					"Set to 50000 chars": 50000,
+				};
 
-				newLength = clampDiffLength(parsed);
+				let newLength: number | undefined;
 
-				if (newLength !== parsed) {
-					ctx.ui.notify(
-						`Value clamped to ${newLength.toLocaleString()} chars (min: ${MIN_DIFF_LENGTH}, max: ${MAX_DIFF_LENGTH}).`,
-						"info",
+				if (choice === "Custom...") {
+					const input = await ctx.ui.input(
+						`Custom max diff length (${MIN_DIFF_LENGTH}-${MAX_DIFF_LENGTH}):`,
+						config.maxDiffLength.toString(),
 					);
+
+					if (!input) {
+						return;
+					}
+
+					const parsed = parseInt(input.trim(), 10);
+					if (isNaN(parsed)) {
+						ctx.ui.notify("Invalid number. Keeping current value.", "warning");
+						return;
+					}
+
+					newLength = clampDiffLength(parsed);
+
+					if (newLength !== parsed) {
+						ctx.ui.notify(
+							`Value clamped to ${newLength.toLocaleString()} chars (min: ${MIN_DIFF_LENGTH}, max: ${MAX_DIFF_LENGTH}).`,
+							"info",
+						);
+					}
+				} else {
+					newLength = lengthMap[choice];
 				}
-			} else {
-				newLength = lengthMap[choice];
+
+				if (newLength !== undefined) {
+					config.maxDiffLength = newLength;
+					await saveConfig(config);
+					ctx.ui.notify(`Max diff length set to ${newLength.toLocaleString()} chars.`, "info");
+				}
 			}
 
-			if (newLength !== undefined) {
-				config.maxDiffLength = newLength;
-				await saveConfig(config);
-				ctx.ui.notify(`Max diff length set to ${newLength.toLocaleString()} chars.`, "info");
+			if (settingChoice.startsWith("Verbosity")) {
+				const verbosityLabels: Record<VerbosityLevel, string> = {
+					short: "Short",
+					simple: "Simple",
+					normal: "Normal",
+					verbose: "Verbose",
+				};
+
+				const verbosityChoice = await ctx.ui.select(
+					`Verbosity: ${verbosityLabels[config.verbosity]}`,
+					[
+						"Short",
+						"Simple",
+						"Normal",
+						"Verbose",
+						"Cancel",
+					],
+				);
+
+				if (!verbosityChoice || verbosityChoice === "Cancel") {
+					return;
+				}
+
+				const verbosityMap: Record<string, VerbosityLevel> = {
+					"Short": "short",
+					"Simple": "simple",
+					"Normal": "normal",
+					"Verbose": "verbose",
+				};
+
+				const newVerbosity = verbosityMap[verbosityChoice];
+				if (newVerbosity) {
+					config.verbosity = newVerbosity;
+					await saveConfig(config);
+					ctx.ui.notify(`Verbosity set to ${verbosityLabels[newVerbosity]}.`, "info");
+				}
 			}
 		},
 	});
