@@ -1,6 +1,6 @@
-# @s1lver091/pi-commit-message
+# pi-commit-message
 
-A [pi](https://github.com/badlogic/pi-mono) extension that adds the `/commit` command to generate Conventional Commits messages from staged diffs and commit directly.
+[pi](https://github.com/badlogic/pi-mono) extension that adds the `/commit` command to generate Conventional Commits messages from staged diffs and commit directly.
 
 ## Features
 
@@ -16,7 +16,7 @@ A [pi](https://github.com/badlogic/pi-mono) extension that adds the `/commit` co
 ### From npm
 
 ```bash
-pi install npm:@s1lver091/pi-commit-message
+pi install npm:pi-commit-message
 ```
 
 ### From GitHub

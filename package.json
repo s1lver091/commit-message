@@ -1,5 +1,5 @@
 {
-  "name": "@s1lver091/pi-commit-message",
+  "name": "pi-commit-message",
   "version": "0.5.0",
   "description": "Pi extension that generates Conventional Commit messages from staged diff and commits via /commit",
   "license": "MIT",
